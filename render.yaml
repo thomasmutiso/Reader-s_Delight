@@ -1,0 +1,20 @@
+# Render Blueprint — Reader's Delight book reader (free static site, no server needed)
+services:
+  - type: web
+    runtime: static
+    name: readers-delight
+    buildCommand: echo "No build step needed"
+    staticPublishPath: .
+    headers:
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' blob:; img-src 'self' blob: data:; font-src 'self' blob: data:; frame-src blob:; worker-src 'self' blob:; connect-src 'self' blob: data:; media-src 'self' blob: data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: no-referrer
+      - path: /lib/*
+        name: Cache-Control
+        value: public, max-age=604800
