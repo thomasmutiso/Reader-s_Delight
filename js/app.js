@@ -102,8 +102,37 @@ async function loadEngine(file, format, stage) {
 /* ---------------- library ---------------- */
 let books = []
 
+const fmtSize = bytes => bytes == null ? '—'
+    : bytes >= 1073741824 ? `${(bytes / 1073741824).toFixed(1)} GB`
+    : bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`
+
+class SpaceError extends Error {}
+const isSpaceError = e => e instanceof SpaceError
+    || ['QuotaExceededError', 'UnknownError'].includes(e?.name)
+    || /quota|space|memory|disk|storage/i.test(e?.message ?? '')
+
+// give a book back as a normal file (lands in the phone's Downloads)
+async function saveCopy(book) {
+    const blob = await db.getFile(book.id)
+    if (!blob) { toast('This book’s file is missing from the app.'); return }
+    const url = URL.createObjectURL(blob)
+    const a = h('a', { href: url, download: book.fileName || `${book.title}.${book.format}` })
+    document.body.append(a); a.click(); a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 60000)
+    toast(`Saving “${book.title}” to your Downloads…`)
+}
+
+async function removeBook(book, { ask = true } = {}) {
+    if (ask && !confirm(`Remove “${book.title}” from Reader’s Delight?\n\nIts copy in the app, your place and its bookmarks will be deleted. If you no longer have the original file, choose “Cancel” and save a copy first.`)) return false
+    await db.deleteBook(book.id)
+    if (coverURLs.has(book.id)) { URL.revokeObjectURL(coverURLs.get(book.id)); coverURLs.delete(book.id) }
+    return true
+}
+
 async function addFiles(files) {
-    const added = []
+    const added = [], failures = []
+    let spaceProblem = null
     for (const file of files) {
         try {
             const format = await detectFormat(file)
@@ -111,6 +140,9 @@ async function addFiles(files) {
             const id = await fileId(file)
             const existing = await db.getBook(id)
             if (existing) { added.push(existing); continue }
+            // check there is room before doing any work
+            const est = await db.usage()
+            if (est?.quota && est.quota - est.usage < file.size * 1.05 + 2097152) throw new SpaceError('no space')
             toast(`Adding “${fileStem(file.name)}”…`, null, 60000)
             const meta = { title: fileStem(file.name), author: '', cover: null }
             // open it off-screen once to read the title, author and cover
@@ -132,14 +164,20 @@ async function addFiles(files) {
                 added: Date.now(), lastOpened: 0, progress: 0, location: null,
             }
             await db.putFile(id, file)
-            await db.putBook(book)
+            try { await db.putBook(book) } catch (e) { await db.deleteBook(id).catch(() => {}); throw e }
             added.push(book)
         } catch (e) {
             console.error(e)
-            toast(`Could not add “${file.name}”: ${e.message}`)
+            if (isSpaceError(e)) {
+                spaceProblem = `Phone storage is full — “${fileStem(file.name)}” (${fmtSize(file.size)}) could not be added.`
+                break   // the rest won't fit either
+            }
+            failures.push(`“${file.name}”: ${e.message}`)
         }
     }
     hideToast()
+    if (spaceProblem) toast(spaceProblem, { label: 'Free up space', fn: openStorage }, 12000)
+    else if (failures.length) toast(`Could not add ${failures.join('; ')}`, null, 8000)
     db.persist()
     await renderLibrary()
     return added
@@ -180,18 +218,70 @@ async function renderLibrary() {
         h('div', { class: 'bar-track' }, h('div', { class: 'bar-fill', style: `width:${pct(b.progress)}` })),
         h('div', { class: 'card-meta' },
             h('span', {}, b.lastOpened ? `${pct(b.progress)} read` : 'New'),
-            h('button', { class: 'icon-btn card-del', title: 'Remove from library', 'aria-label': `Remove ${b.title}`,
-                onclick: async e => {
-                    e.stopPropagation()
-                    if (!confirm(`Remove “${b.title}” and its bookmarks from this device?`)) return
-                    await db.deleteBook(b.id)
-                    renderLibrary()
-                } }, h('svg', {}, svgUse('i-trash')))),
+            h('span', { class: 'card-btns' },
+                h('button', { class: 'icon-btn card-del', title: 'Save a copy to phone', 'aria-label': `Save a copy of ${b.title}`,
+                    onclick: e => { e.stopPropagation(); saveCopy(b) } }, h('svg', {}, svgUse('i-download'))),
+                h('button', { class: 'icon-btn card-del', title: 'Remove from library', 'aria-label': `Remove ${b.title}`,
+                    onclick: async e => {
+                        e.stopPropagation()
+                        if (await removeBook(b)) renderLibrary()
+                    } }, h('svg', {}, svgUse('i-trash'))))),
     )))
 
     const est = await db.usage()
-    if (est?.usage) $('#storage-note').textContent =
-        `Your books are stored on this device only · ${(est.usage / 1048576).toFixed(1)} MB used`
+    const total = books.reduce((n, b) => n + (b.size || 0), 0)
+    $('#storage-note').textContent = books.length
+        ? `${books.length} ${books.length === 1 ? 'book' : 'books'} · ${fmtSize(total)}${est?.quota ? ` · ${fmtSize(Math.max(0, est.quota - est.usage))} free for books` : ''}`
+        : ''
+}
+
+/* ---------------- storage screen ---------------- */
+async function openStorage() {
+    const dlg = $('#storage-dlg')
+    const est = await db.usage()
+    let persisted = false
+    try { persisted = await navigator.storage?.persisted?.() } catch {}
+    const list = (await db.getBooks()).sort((a, b) => (b.size || 0) - (a.size || 0))
+    const total = list.reduce((n, b) => n + (b.size || 0), 0)
+    const free = est?.quota ? Math.max(0, est.quota - est.usage) : null
+    const finished = list.filter(b => (b.progress ?? 0) >= .98)
+
+    const rows = list.map(b => h('tr', {},
+        h('td', {}, h('div', { class: 'st-title' }, b.title), h('div', { class: 'st-sub' }, `${b.format.toUpperCase()} · ${b.lastOpened ? `${pct(b.progress)} read` : 'not opened yet'}`)),
+        h('td', { class: 'st-size' }, fmtSize(b.size)),
+        h('td', { class: 'st-act' },
+            h('button', { class: 'icon-btn', title: 'Save a copy to phone', 'aria-label': `Save a copy of ${b.title}`, onclick: () => saveCopy(b) }, h('svg', {}, svgUse('i-download'))),
+            h('button', { class: 'icon-btn', title: 'Remove from library', 'aria-label': `Remove ${b.title}`, onclick: async () => {
+                if (await removeBook(b)) { await renderLibrary(); openStorage() }
+            } }, h('svg', {}, svgUse('i-trash'))))))
+
+    dlg.replaceChildren(h('div', { class: 'st-wrap' },
+        h('div', { class: 'st-head' },
+            h('h2', {}, 'Storage'),
+            h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: () => dlg.close() }, h('svg', {}, svgUse('i-x')))),
+        h('table', { class: 'st-summary' }, h('tbody', {},
+            h('tr', {}, h('th', {}, 'Books in the app'), h('td', {}, `${list.length} · ${fmtSize(total)}`)),
+            h('tr', {}, h('th', {}, 'Space left for books'), h('td', {}, free == null ? 'Unknown' : fmtSize(free))),
+            h('tr', {}, h('th', {}, 'Protected by Chrome'), h('td', {}, persisted
+                ? h('span', { class: 'ok' }, 'Yes — kept even when the phone runs low on space')
+                : h('span', {}, h('span', { class: 'warn' }, 'Not yet '),
+                    h('button', { class: 'btn small', onclick: async () => {
+                        const ok = await db.persist()
+                        toast(ok ? 'Your library is now protected.' : 'Chrome declined for now. Installing the app on your home screen usually allows it.')
+                        openStorage()
+                    } }, 'Protect my library')))))),
+        h('p', { class: 'st-note' }, 'Books here are copies kept inside Chrome. Clearing Chrome’s “site data” deletes them. Keep the originals somewhere safe, such as Google Drive or your computer.'),
+        finished.length ? h('button', { class: 'btn', onclick: async () => {
+            const size = finished.reduce((n, b) => n + (b.size || 0), 0)
+            if (!confirm(`Remove ${finished.length} finished ${finished.length === 1 ? 'book' : 'books'} (${fmtSize(size)})?\n\n${finished.map(b => '• ' + b.title).join('\n')}\n\nSave copies first if you no longer have the originals.`)) return
+            for (const b of finished) await removeBook(b, { ask: false })
+            await renderLibrary(); openStorage()
+            toast(`Freed ${fmtSize(size)}.`)
+        } }, h('svg', {}, svgUse('i-trash')), h('span', {}, `Remove ${finished.length} finished ${finished.length === 1 ? 'book' : 'books'} · ${fmtSize(finished.reduce((n, b) => n + (b.size || 0), 0))}`)) : null,
+        list.length ? h('table', { class: 'st-list' },
+            h('thead', {}, h('tr', {}, h('th', {}, 'Book (largest first)'), h('th', { class: 'st-size' }, 'Size'), h('th', {}, ''))),
+            h('tbody', {}, rows)) : h('p', { class: 'st-note' }, 'No books yet.')))
+    if (!dlg.open) dlg.showModal()
 }
 const svgUse = id => { const u = document.createElementNS('http://www.w3.org/2000/svg', 'use'); u.setAttribute('href', `#${id}`); return u }
 
@@ -563,6 +653,8 @@ function wire() {
         if (files.length === 1 && added[0]) openBook(added[0].id)
     }
     $('#lib-filter').oninput = debounce(renderLibrary, 150)
+    $('#storage-btn').onclick = openStorage
+    $('#storage-dlg').addEventListener('click', e => { if (e.target === $('#storage-dlg')) $('#storage-dlg').close() })
 
     // drag and drop anywhere on the library
     let dragDepth = 0

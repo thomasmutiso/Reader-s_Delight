@@ -28,8 +28,8 @@ const tx = async (store, mode, fn) => {
         if (r instanceof IDBRequest) r.onsuccess = () => { result = r.result }
         else result = r
         t.oncomplete = () => resolve(result)
-        t.onerror = () => reject(t.error)
-        t.onabort = () => reject(t.error)
+        t.onerror = () => reject(t.error ?? new Error('Saving failed'))
+        t.onabort = () => reject(t.error ?? new Error('Saving failed — storage may be full'))
     })
 }
 

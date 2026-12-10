@@ -1,5 +1,5 @@
 // Offline support: the app keeps working without internet once visited.
-const VERSION = 'readers-delight-v1'
+const VERSION = 'readers-delight-v2'
 const CORE = [
   './', 'index.html', 'css/app.css', 'css/textlayer.css',
   'js/app.js', 'js/db.js', 'js/formats.js', 'js/page-reader.js', 'js/reflow-reader.js',
