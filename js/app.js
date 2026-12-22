@@ -133,6 +133,7 @@ async function removeBook(book, { ask = true } = {}) {
 async function addFiles(files) {
     const added = [], failures = []
     let spaceProblem = null
+    let lastError = null
     for (const file of files) {
         try {
             const format = await detectFormat(file)
@@ -168,18 +169,25 @@ async function addFiles(files) {
             added.push(book)
         } catch (e) {
             console.error(e)
-            if (isSpaceError(e)) {
+            // only blame storage when the numbers say storage really is short
+            const est = await db.usage().catch(() => null)
+            const reallyShort = e instanceof SpaceError || (est?.quota && est.quota - est.usage < file.size * 1.05 + 2097152)
+            if (reallyShort) {
                 spaceProblem = `Phone storage is full — “${fileStem(file.name)}” (${fmtSize(file.size)}) could not be added.`
                 break   // the rest won't fit either
             }
-            failures.push(`“${file.name}”: ${e.message}`)
+            failures.push(`“${fileStem(file.name)}” — ${db.describe(e)}`)
+            lastError = db.describe(e)
         }
     }
     hideToast()
     if (spaceProblem) toast(spaceProblem, { label: 'Free up space', fn: openStorage }, 12000)
-    else if (failures.length) toast(`Could not add ${failures.join('; ')}`, null, 8000)
+    else if (failures.length) {
+        try { localStorage.setItem('readers-delight-last-error', `${new Date().toLocaleString()} · ${lastError}`) } catch {}
+        toast(`Could not add ${failures.join('; ')}`, { label: 'Repair library', fn: openStorage }, 15000)
+    }
     db.persist()
-    await renderLibrary()
+    await renderLibrary().catch(console.error)
     return added
 }
 
@@ -235,13 +243,58 @@ async function renderLibrary() {
         : ''
 }
 
+/* ---------------- library health check & repair ---------------- */
+const APP_VERSION = '1.3 · 22 Dec 2026'
+function healthSection(list) {
+    const out = h('div', { class: 'st-health' })
+    const show = (title, result, extra) => out.replaceChildren(
+        h('div', { class: `st-health-head ${result.ok ? 'ok' : 'warn'}` }, title),
+        h('table', { class: 'st-steps' }, h('tbody', {}, result.steps.map(st => h('tr', {},
+            h('td', {}, st.ok ? '✅' : '❌'), h('td', {}, st.label, st.error ? h('div', { class: 'st-sub' }, st.error) : null))))),
+        ...(extra ? [extra] : []), buttons(),
+        h('p', { class: 'st-sub', style: 'margin-top:10px' }, `App version ${APP_VERSION}`))
+    const lastErr = (() => { try { return localStorage.getItem('readers-delight-last-error') } catch { return null } })()
+    const buttons = () => h('div', { class: 'st-health-btns' },
+        h('button', { class: 'btn small', onclick: async () => {
+            out.querySelector('.st-health-btns')?.replaceChildren(h('span', { class: 'st-sub' }, 'Checking…'))
+            const r = await db.selfTest()
+            show(r.ok ? 'Library is working properly' : 'The library has a problem', r,
+                r.ok ? h('p', { class: 'st-note' }, 'Saving works. If a book still won’t add, the phone could not read that file — try copying it to Downloads again.') : null)
+        } }, 'Check library'),
+        h('button', { class: 'btn small danger', onclick: async () => {
+            const n = list.length
+            const msg = n
+                ? `Repair the library?\n\nThis deletes the app’s storage and starts a clean one. Your ${n} ${n === 1 ? 'book' : 'books'}, places and bookmarks in the app will be removed. Your original files on the phone are not touched.\n\nSave copies first if you no longer have the originals.`
+                : 'Repair the library?\n\nThis deletes the app’s storage and starts a clean one. Your original files on the phone are not touched.'
+            if (!confirm(msg)) return
+            out.querySelector('.st-health-btns')?.replaceChildren(h('span', { class: 'st-sub' }, 'Repairing…'))
+            let r
+            try { r = await db.repair() }
+            catch (e) { r = { ok: false, steps: [{ label: 'Delete the old library', ok: false, error: db.describe(e) }] } }
+            try { localStorage.removeItem('readers-delight-last-error') } catch {}
+            coverURLs.clear()
+            await db.persist()
+            await renderLibrary()
+            show(r.ok ? 'Repaired — the library is working. You can add your books again.' : 'Repair did not fix it', r,
+                r.ok ? null : h('p', { class: 'st-note' }, 'Please send a screenshot of this screen so the cause can be found.'))
+        } }, 'Repair library'))
+    out.append(
+        h('div', { class: 'st-health-head' }, 'Library health'),
+        lastErr ? h('p', { class: 'st-note' }, `Last problem: ${lastErr}`) : null,
+        buttons(),
+        h('p', { class: 'st-sub', style: 'margin-top:10px' }, `App version ${APP_VERSION}`))
+    return out
+}
+
 /* ---------------- storage screen ---------------- */
 async function openStorage() {
     const dlg = $('#storage-dlg')
     const est = await db.usage()
     let persisted = false
     try { persisted = await navigator.storage?.persisted?.() } catch {}
-    const list = (await db.getBooks()).sort((a, b) => (b.size || 0) - (a.size || 0))
+    let list = []
+    try { list = (await db.getBooks()).sort((a, b) => (b.size || 0) - (a.size || 0)) }
+    catch (e) { try { localStorage.setItem('readers-delight-last-error', `${new Date().toLocaleString()} · ${db.describe(e)}`) } catch {} }
     const total = list.reduce((n, b) => n + (b.size || 0), 0)
     const free = est?.quota ? Math.max(0, est.quota - est.usage) : null
     const finished = list.filter(b => (b.progress ?? 0) >= .98)
@@ -271,6 +324,7 @@ async function openStorage() {
                         openStorage()
                     } }, 'Protect my library')))))),
         h('p', { class: 'st-note' }, 'Books here are copies kept inside Chrome. Clearing Chrome’s “site data” deletes them. Keep the originals somewhere safe, such as Google Drive or your computer.'),
+        healthSection(list),
         finished.length ? h('button', { class: 'btn', onclick: async () => {
             const size = finished.reduce((n, b) => n + (b.size || 0), 0)
             if (!confirm(`Remove ${finished.length} finished ${finished.length === 1 ? 'book' : 'books'} (${fmtSize(size)})?\n\n${finished.map(b => '• ' + b.title).join('\n')}\n\nSave copies first if you no longer have the originals.`)) return
@@ -746,7 +800,12 @@ function wire() {
 }
 
 wire()
-await renderLibrary()
+try { await renderLibrary() }
+catch (e) {
+    console.error(e)
+    $('#empty').hidden = false
+    toast(`Your library could not be opened (${db.describe(e)}).`, { label: 'Repair library', fn: openStorage }, 20000)
+}
 // reopen a book straight from a #book/<id> link (e.g. after a refresh)
 const m = location.hash.match(/^#book\/([0-9a-f]+)$/)
 if (m) { history.replaceState({ book: m[1] }, '', location.hash); openBook(m[1]) }

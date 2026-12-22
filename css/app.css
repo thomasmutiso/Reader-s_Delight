@@ -298,3 +298,13 @@ body.theme-sepia .page-reader.kind-pdf canvas { filter: sepia(.35) brightness(.9
   #lib-filter { min-width: 0; width: 140px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+
+.st-health { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
+.st-health-head { font-weight: 700; margin-bottom: 6px; }
+.st-health-head.ok { color: #2f7a3e; } .st-health-head.warn { color: #b3541e; }
+body.theme-night .st-health-head.ok { color: #7fcf8f; }
+.st-steps { border-collapse: collapse; margin: 4px 0 8px; font-size: .9rem; }
+.st-steps td { padding: 3px 8px 3px 0; vertical-align: top; }
+.st-health-btns { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.btn.danger { color: #b3361e; border-color: color-mix(in srgb, #b3361e 40%, var(--line)); }
+body.theme-night .btn.danger { color: #ff9a80; }
